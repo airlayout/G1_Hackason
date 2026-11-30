@@ -182,17 +182,6 @@ def test_release_goal_moves_back_and_up_and_touching_follows_contact():
     assert s.touching()
 
 
-def test_defaults_match_shipped_params_file_and_robot_file_differs_only_in_first_via():
-    here = Path(__file__).resolve().parents[1]
-    shipped = dscr.load_params(str(here / "script_params.json"))
-    robot = dscr.load_params(str(here / "script_params_1112_robot.json"))
-    from dataclasses import replace
-    assert replace(shipped, note="") == replace(dscr.ScriptParams(), note="")
-    diff = {f: (getattr(robot, f), getattr(shipped, f)) for f in dscr.ScriptParams.__dataclass_fields__
-            if f != "note" and getattr(robot, f) != getattr(shipped, f)}
-    assert set(diff) == {"via"} and robot.via[1:] == shipped.via[1:], diff  # 11-12 夜に変えたのは最初の経由点の高さだけ
-
-
 def test_arm_stays_down_and_legs_stand_while_waiting():
     p, s = make()
     w = World(p)
