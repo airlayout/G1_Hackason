@@ -4,6 +4,7 @@ G1にエンタメ系の動作（ダンス・ジェスチャー・パフォーマ
 
 ## 構成
 
+- [クレーンゲームの設計軸と選択肢](CraneGame/index.html) — 初回方針、台の種類、比較案、評価観点、決定履歴。ブラウザーで開いて参照できます。
 - `sim/` — シミュレーション（`G1_HuggingFace/`と同じMuJoCo/lerobotスタック）上での
   動作の検証
 - `real/` — 実機G1での実行
@@ -39,6 +40,42 @@ VLA動作と共通の課題。動作の事後条件は直立姿勢へ戻すこ�
 
 失敗した内容は`FAILURES.md`に記録する。
 
+## 開発ルール
+
+- 依存は`Common/`配下のみ。他チームのフォルダ（`Mapping/`, `Navigation/`,
+  `Perception/`等）は import しない
+- 共通で使うもの（地図作成・自己位置推定・巡回・安全停止）は`Common/`に置く
+- エンタメ側に閉じるもの（ゲームのルール判定・参加者向けUI・演出）は
+  `Entame/`配下に閉じる
+
+### セットアップ手順
+
+```bash
+git clone <repo-url>
+cd G1_Hackason
+git checkout Dev/Entame
+
+# 作業ブランチを作成（Dev/Entame という ref が既に存在するため
+# `Dev/Entame/<名前>` は git の仕様上作成できない。別名にする）
+git checkout -b feature/entame-<自分の作業名>
+
+# 作業ツリーを Common/ と Entame/ だけに絞る（他チームのフォルダを誤って
+# 編集しないための保険。git管理・履歴には影響しない、ローカル表示のみの設定）
+git sparse-checkout init --cone
+git sparse-checkout set Common Entame
+```
+
+作業が終わったら`feature/entame-<名前>`ブランチから`Dev/Entame`へPRを出す。
+
 ## 状態
 
-未着手。実現方法（SDK方式 / lerobot方式）も未決定。
+2026-09-29版の実機エンタメ統合デモ（Reaction・MotionDecode・Patrol）は
+[real/integrated_demo/README.md](real/integrated_demo/README.md) を参照してください。
+固定snapshotと必要資産を同梱しています。今回は実機未検証で、当日のGit管理外runtime
+bundle等の再現制約を記録しています。
+
+腕の定型モーション（SDK方式、`real/arm_wave_real.py`）は実機で"high wave"の動作を
+確認済み。ダンス・独自振り付け（lerobot方式）は未着手・未決定のまま。
+
+Pepper向けVLM Brainの独立したsnapshotを追加しました。
+[real/pepper_vlm_brain/README.md](real/pepper_vlm_brain/README.md) にsource情報とUbuntu利用の前提を記載しています。

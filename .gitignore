@@ -11,6 +11,9 @@ MUJOCO_LOG.TXT
 # 学習済み checkpoint（IsaacSim_Env/checkpoints/ は共有のため追跡対象。それ以外の .pt は除外）
 *.pt
 !IsaacSim_Env/checkpoints/*.pt
+# ボタン押しの学習した方策（評価用の Agent が読む。230 KB 程度。学習し直したら上書きする）
+!Button_Press/RL/agent/policy.pt
+!Button_Press/J1-gen/weights/button_final8.pt
 
 # SLAM の作業中に保存した確認用の地図（完成版のみ手動で追加する）
 IsaacSim_Env/maps/check*
@@ -34,6 +37,12 @@ Mapping/real/.env
 Mapping/real/dist/
 Mapping/real/.mapping-state.json
 
+# Perception の検出結果出力（再生成できるため追跡しない）
+Perception/sim/outputs/*
+!Perception/sim/outputs/.gitkeep
+Perception/real/outputs/*
+!Perception/real/outputs/.gitkeep
+
 # このPCだけに置くローカル専用データ（共有しない・再取得できるもの）
 _local/
 
@@ -46,6 +55,8 @@ Navigation/sim/assets/
 Navigation/sim/maps/
 # Navigation 専用の uv 環境（uv sync で再生成できる）
 Navigation/.venv/
+# nav3 専用の3.12 venv（rclpy用。--system-site-packagesで作り直せる。1GB超）
+Navigation/nav3/.venv_amcl/
 
 # 外部リポジトリのクローン（それぞれ独自の .git を持つ）
 Mapping/real/vendor/
@@ -71,3 +82,33 @@ Mapping/real/quickstart/live/.last_run
 # 指紋（UpDown-SC）の外部クローンと地図ごとの台帳（setup.sh / initial_pose.sh が作り直す）
 Mapping/real/quickstart/fingerprint/.updown-sc/
 Mapping/real/quickstart/fingerprint/cache/
+
+# nav2_stable: 点群→占有格子ツール専用venv(pip installで再生成できる。open3d同梱で1.8GB超)
+Navigation/nav2_stable/tools/pointcloud_to_occupancy_grid/.venv/
+# nav2_stable: ビルド成果物(colcon build / cmake で再生成できる)
+Navigation/nav2_stable/g1_sdk_bridge_cpp/build/
+Navigation/nav2_stable/g1_ws/build/
+Navigation/nav2_stable/g1_ws/install/
+Navigation/nav2_stable/g1_ws/log/
+
+# 地図の素になる巨大ファイル（2026-09-16 追加）
+# ⚠️ **消さないこと。** 地図を作り直すときに要る。git に入れないだけ。
+#    生成物（trajectory/*.tum と maps/*.pgm）はリポジトリに入れてあるので、
+#    これらが無くても地図は使える。
+Navigation/nav2_stable/0911_robag/
+# 2026-09-23 に Sorasta で取った計測一式(rosbag 877MB + RGB 313MB)。地図の素
+Navigation/nav2_stable/0923_rosbag/
+Navigation/nav2_stable/maps/clouds/
+Navigation/*.pcd
+
+# G1 Console: 実機から取った生データ（巨大 / bash_history・ネットワーク情報を含む）。手元保管のみ
+Console/docs/g1_snapshot/
+Console/docs/g1_logs/
+Console/docs/g1_snapshot.tgz
+Console/docs/extracted/
+Console/settings.json
+Console/jetson/camera_stream.pid
+Console/jetson/camera_stream.log
+# 機器の生データ（公開リポジトリには載せない）と、Unitree 公式ドキュメントの保存コピー（著作権は Unitree）
+Console/docs/g1_raw/
+Console/docs/unitree-g1-developer/

@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Stealth Game PoC</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<h1>STEALTH GAME PoC</h1>
+
+<a href="editor.html" id="editor-link">ステージエディタを開く</a>
+
+<div id="level-select">
+  <h2>LEVEL SELECT</h2>
+</div>
+
+<div id="level-options">
+  <label><input id="play-mini-robot" type="checkbox" /> LOVOT と一緒に行く（START から同行する）</label>
+  <label><input id="play-rescue" type="checkbox" /> LOVOT を救出する（TARGET の位置にいる LOVOT を START へ連れて帰る。TARGET は取らない。「一緒に行く」は無効）</label>
+</div>
+
+<div id="play-controls" class="hidden">
+  <button id="btn-retry">やり直す</button>
+  <button id="btn-back">レベル選択に戻る</button>
+</div>
+
+<p id="play-rules" class="hidden">
+  矢印キーで移動し、警備員(赤)の視野(扇形)を避けてTARGETを取ろう。<br />
+  視野に入ると一発GAME OVER。<br />
+  TARGETを取ったらSTARTまで戻ればCLEAR。<br />
+  <b>救出ルール</b>: 囚われのミニロボット(橙)はTARGETの位置でステイモード。そばまで行ってSpaceキー(実機ではLOVOTのセンサーホーンのモードスイッチ)で通常モードにし、連れてSTARTへ帰ればCLEAR。ステイモード中のミニロボットは見つかっても判定しない。<br />
+  ミニロボット(橙)を連れて行く設定のときは、ミニロボットも見つかったらGAME OVER。CLEARには人とミニロボットの両方がSTARTに戻る必要がある（ミニロボットは遅い）。
+</p>
+
+<canvas id="game-canvas" class="hidden"></canvas>
+
+<div id="overlay" class="hidden">
+  <div id="overlay-title"></div>
+  <div id="overlay-hint"></div>
+</div>
+
+<script type="module" src="main.js"></script>
+</body>
+</html>
