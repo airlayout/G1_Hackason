@@ -200,7 +200,7 @@ class TestRealtimeVideoFeed:
 
         feed = rms.VideoFeed.__new__(rms.VideoFeed)
         feed.reader, feed.realtime, feed.stride, feed.limit = FakeReader(), True, 1, None
-        feed.used, feed.wall0, feed.ahead = 0, None, None
+        feed.used, feed.wall0, feed.ahead, feed.offset = 0, None, None, 0.0
         feed.stats = types.SimpleNamespace(received=0)
         clock = {"t": 1000.0}
         monkeypatch.setattr(rms.time, "time", lambda: clock["t"])

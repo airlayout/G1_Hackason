@@ -115,7 +115,24 @@ R=~/work_inoue/phone_slam/rec
 ls -t $R/cam1_*.mp4 $R/cam2_*.mp4 | head -4                       # 最新の回の 2 本を探す
 FORCE=1 bash start_multicam.sh $R/cam1_<日時>.mp4,$R/cam2_<日時>.mp4 --names cam1,cam2
 #   ↑ 11-18 10:30 以降の録画は 15 fps なので全部のこまを使う。それより前の 30 fps の録画は --stride 2 を付ける
+#   ↑ 2 本の録り始めのずれは名前の時刻から自動で合わせる（記録に「録画の録り始めのずれ: cam1 +7.91 秒」と出る）
+
+# 資料の動画（地図がたまっていく様子）と結果の地図の静止画（12-01〜。growth.npz のある結果だけ）
+RES=~/work_inoue/phone_slam/results/<日時>_slammc
+~/miniforge3/envs/mast3r/bin/python render_growth.py $RES --still-prefix $RES/slam_map --zoom 1.1   # _top.png・_oblique.png
+~/miniforge3/envs/mast3r/bin/python render_growth.py $RES --real <実際の様子の動画.mov> --out $RES/slam_growth.mp4
+#   ↑ 左に実際の様子（creation_time＝撮り始めで重ねる。ずれたら --real-start <秒の時計の時刻>）とスマホ 2 台の画、右に地図。
+#     107 秒の動画で 10 分ほど。--real を付けなければ左の上は空
+~/miniforge3/envs/mast3r/bin/python export_map3d.py $RES --out $RES/map3d.pcd   # 回して見る 3D（5 秒ほど）
+#   ↑ 静止画と同じ点（確からしさ 3 以上・天井を切る）を z が上の PCD（x y z rgb）に。2 台の軌跡は細い管の点で足す。
+#     単体で見る: G1_Hackason/Mapping/real/quickstart/pcd_to_html.py map3d.html 地図=map3d.pcd --rgb --no-ceiling --tight --voxel 0 --trim 0
+#     PowerPoint の 3D モデル: docs/スライド/pcd_to_glb.py map3d.pcd map3d.glb --rgb --trim 0 --points 40000
 ```
+
+保存の中身（12-01〜）: `growth.npz` に 0.5 秒おきの全部のキーフレームの姿勢・カメラの状態と、キーフレームごとの点（縦横 2 つおき）・色・
+確からしさ・時刻を入れる。地図を作り直したら前の地図の分は捨てる。12-01 より前の結果には無いので、録画から回し直す。
+動画の天井は切ってある（胸の高さと天井の間の 4 割より上の点。`--ceiling-cut 1` で切らない）。軌跡の線は、同じカメラの
+キーフレームの間が 2.5 秒より空いた所（見失って戻った所）で切る。
 
 - 生の既定は長い辺 384（速さ優先）・緩い再測位。録画から回すときは長い辺 512。`--reloc-strict` で上流の厳しい再測位、
   `--img-size`・`--gn-iters` などは `python run_multicam_slam.py -h`
@@ -225,6 +242,9 @@ TUM の机の 2 本（fr1_desk・fr1_desk2。同じ机を別の道で撮った�
 | `run_phone_slam.py --source …` | 本体。源は `rtsp://…`・録画のファイル（`--realtime` で生と同じく遅れたこまを捨てる）・上流の dataset のフォルダ |
 | `start_multicam.sh [源] / stop / log / reset / view / rec on\|off` | 2 台で 1 つの地図（3b 節）。`start_slam.sh` を `RUNNER=run_multicam_slam.py`・`SLAM_ID=mc` で回し、MediaMTX の録画を API で入れ切りする |
 | `run_multicam_slam.py --source a,b` | 2 台以上の本体（主ループ）。`multicam_core.py`（後ろの最適化・再測位・保存）・`multicam_viz.py`（表示） |
+| `growth_log.py` | 地図がたまっていく様子の記録（0.5 秒おきの全部のキーフレームの姿勢・カメラの状態 → 保存で `growth.npz`） |
+| `render_growth.py <結果>` | `growth.npz` から資料の動画（左に実際の様子とスマホ 2 台の画・右に地図）と結果の地図の静止画（上から・斜め）を作る |
+| `export_map3d.py <結果> --out <.pcd>` | `growth.npz` の最後の地図を、回して見る 3D の PCD（z が上・色つき・2 台の軌跡の管つき）に書き出す |
 | `fast_mast3r.py` | MASt3R の推論を fp16 にする差し込み・画の長い辺を 512 以外にする差し込み（上流の中身は書き換えない） |
 | `video_file.py` | 録画を ffmpeg で読む口（途中で解像度が変わる iPhone の録画も読める） |
 | `tests/bench_mast3r.py <録画>` | 1 こまの追跡と後ろの照合の時間を、fp32 と fp16 で測り比べる |

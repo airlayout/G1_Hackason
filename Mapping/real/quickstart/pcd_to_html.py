@@ -28,6 +28,7 @@ MD 内の <script> も多くのビューアで除去されるため、**MD か�
     python pcd_to_html.py out.html 加工前=map_raw.pcd 加工後=map_clean.pcd
     python pcd_to_html.py frag.html 加工前=a.pcd 加工後=b.pcd --fragment
     python pcd_to_html.py out.html 地図=map.pcd --voxel 0.05 --title "UiS_room_v1"
+    python pcd_to_html.py out.html 地図=slam.pcd --rgb --no-ceiling   # 点の色はファイルの色（写真の SLAM 地図など）
 
 `--voxel` は表示用の間引き。既定0.08で100万点級が30万点程度になり、1点群あたり
 約3MBになる。0にすると間引かない（重くなる）。
@@ -54,24 +55,43 @@ def parse_args() -> argparse.Namespace:
                         help="各軸で上下から捨てるパーセンタイル。外れ値で画角が潰れるのを防ぐ")
     parser.add_argument("--fragment", action="store_true",
                         help="単体ページではなく、報告書に貼り込む断片を出力する")
+    parser.add_argument("--rgb", action="store_true",
+                        help="点の色をファイルの色（PCD の rgb・PLY の色）にする。高さの色と凡例は使わない")
+    parser.add_argument("--no-ceiling", action="store_true",
+                        help="天井を探して切らない（天井を切り済みの点群・床と天井が無い点群向け）。天井のボタンも出さない")
+    parser.add_argument("--tight", action="store_true",
+                        help="最初の画角を点の箱が収まるまで寄せる（既定はどの向きに回しても出ない遠さ）")
+    parser.add_argument("--unit", default="m",
+                        help="広がりの表示の単位（実寸でない点群なら「SLAM の単位」など）")
     return parser.parse_args()
 
 
-def load_cloud(path: Path, voxel: float, trim: float) -> np.ndarray:
-    points = np.asarray(o3d.io.read_point_cloud(str(path)).points)
+def load_cloud(path: Path, voxel: float, trim: float,
+               rgb: bool = False) -> "tuple[np.ndarray, np.ndarray | None]":
+    """(点, 色)。色は rgb のときだけ uint8 の (N, 3)、それ以外は None"""
+    cloud = o3d.io.read_point_cloud(str(path))
+    points = np.asarray(cloud.points)
     if points.size == 0:
         raise SystemExit(f"点が読めません: {path}")
+    colors = None
+    if rgb:
+        if not cloud.has_colors():
+            raise SystemExit(f"--rgb ですが色がありません: {path}")
+        colors = np.round(np.asarray(cloud.colors) * 255).clip(0, 255).astype(np.uint8)
     if trim > 0:
         keep = np.ones(len(points), bool)
         for axis in range(3):
             low, high = np.percentile(points[:, axis], [trim, 100.0 - trim])
             keep &= (points[:, axis] >= low) & (points[:, axis] <= high)
         points = points[keep]
+        colors = colors[keep] if colors is not None else None
     if voxel > 0:
         keys = np.floor(points / voxel).astype(np.int64)
         _, first = np.unique(keys, axis=0, return_index=True)
-        points = points[np.sort(first)]
-    return points
+        first = np.sort(first)
+        points = points[first]
+        colors = colors[first] if colors is not None else None
+    return points, colors
 
 
 def detect_ceiling(points: np.ndarray, margin: float = 0.35) -> "float | None":
@@ -226,7 +246,7 @@ FRAGMENT = """
     <div class="pcv-stage" data-pcv="stage">
       <canvas data-pcv="canvas"></canvas>
       <div class="pcv-hint" data-pcv="hint">クリックすると操作できます</div>
-      <div class="pcv-legend">
+      <div class="pcv-legend" data-pcv="legend">
         高さ Z [m]
         <div class="pcv-ramp"></div>
         <div class="pcv-ends"><span data-pcv="zlo"></span><span data-pcv="zhi"></span></div>
@@ -264,14 +284,17 @@ function decode(b64) {
 
 const VERT = `
 attribute vec3 aQ;
+attribute vec3 aC;
 uniform mat4 uMVP;
 uniform vec3 uScale, uOffset;
 uniform vec2 uZRange;
 uniform float uPointSize;
 uniform float uZCut;
 varying float vT;
+varying vec3 vC;
 void main() {
   vec3 p = aQ * uScale + uOffset;
+  vC = aC;
   vT = clamp((p.z - uZRange.x) / max(uZRange.y - uZRange.x, 1e-6), 0.0, 1.0);
   gl_PointSize = uPointSize;
   if (p.z > uZCut) {
@@ -285,6 +308,8 @@ void main() {
 const FRAG = `
 precision mediump float;
 varying float vT;
+varying vec3 vC;
+uniform float uRgb;
 vec3 ramp(float t) {
   vec3 c0 = vec3(0.13,0.35,0.85), c1 = vec3(0.10,0.75,0.90), c2 = vec3(0.25,0.85,0.35);
   vec3 c3 = vec3(0.95,0.90,0.20), c4 = vec3(0.98,0.55,0.10), c5 = vec3(0.90,0.16,0.16);
@@ -295,7 +320,7 @@ vec3 ramp(float t) {
   if (s < 4.0) return mix(c3, c4, s - 3.0);
   return mix(c4, c5, s - 4.0);
 }
-void main() { gl_FragColor = vec4(ramp(vT), 1.0); }`;
+void main() { gl_FragColor = vec4(uRgb > 0.5 ? vC : ramp(vT), 1.0); }`;
 
 function shader(type, src) {
   const s = gl.createShader(type);
@@ -312,6 +337,8 @@ gl.useProgram(prog);
 
 const loc = {
   aQ: gl.getAttribLocation(prog, "aQ"),
+  aC: gl.getAttribLocation(prog, "aC"),
+  rgb: gl.getUniformLocation(prog, "uRgb"),
   mvp: gl.getUniformLocation(prog, "uMVP"),
   scale: gl.getUniformLocation(prog, "uScale"),
   offset: gl.getUniformLocation(prog, "uOffset"),
@@ -326,6 +353,14 @@ for (const c of CLOUDS) {
   c.buffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, c.buffer);
   gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  if (c.rgb) {                        // 点の色（uint8 の r g b）
+    const bin = atob(c.rgb), col = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) col[i] = bin.charCodeAt(i);
+    c.rgb = true;
+    c.colorBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, c.colorBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, col, gl.STATIC_DRAW);
+  }
 }
 
 // 行列（列優先）
@@ -382,9 +417,34 @@ function reset(name) {
   cam.dist = radius / Math.sin(Math.min(halfV, halfH)) * 1.06;
   cam.az = -Math.PI / 2;
   cam.el = v.el;
+  if (c.tight) {
+    const zTop = (roofOff && c.zcut != null) ? c.zcut : c.offset[2] + c.span[2];
+    cam.dist = tightDist(c, zTop, Math.tan(halfH), Math.tan(halfV));
+  }
   root.querySelectorAll('[data-pcv="view"]').forEach(
     (b) => b.setAttribute("aria-pressed", String(b.dataset.view === view)));
   draw();
+}
+
+// 点の箱の 8 隅が今の向きの画面に収まる、いちばん近い距離
+function tightDist(c, zTop, tanH, tanV) {
+  const ce = Math.cos(cam.el), se = Math.sin(cam.el);
+  const f = [ce * Math.cos(cam.az), ce * Math.sin(cam.az), se];   // 中心から目へ
+  const up = VIEWS[view].up;
+  let x = [up[1]*f[2] - up[2]*f[1], up[2]*f[0] - up[0]*f[2], up[0]*f[1] - up[1]*f[0]];
+  const lx = Math.hypot(x[0], x[1], x[2]) || 1;
+  x = x.map((v) => v / lx);
+  const y = [f[1]*x[2] - f[2]*x[1], f[2]*x[0] - f[0]*x[2], f[0]*x[1] - f[1]*x[0]];
+  const lo = c.offset, hi = [lo[0] + c.span[0], lo[1] + c.span[1], zTop];
+  let need = 0;
+  for (const cx of [lo[0], hi[0]]) for (const cy of [lo[1], hi[1]]) for (const cz of [lo[2], hi[2]]) {
+    const d = [cx - cam.target[0], cy - cam.target[1], cz - cam.target[2]];
+    const px = d[0]*x[0] + d[1]*x[1] + d[2]*x[2];
+    const py = d[0]*y[0] + d[1]*y[1] + d[2]*y[2];
+    const pz = d[0]*f[0] + d[1]*f[1] + d[2]*f[2];
+    need = Math.max(need, pz + Math.abs(px) / tanH, pz + Math.abs(py) / tanV);
+  }
+  return need * 1.04;
 }
 
 function draw() {
@@ -411,6 +471,15 @@ function draw() {
   gl.uniform2fv(loc.zRange, [c.zlo, c.zhi]);
   gl.uniform1f(loc.pointSize, pointSize * dpr);
   gl.uniform1f(loc.zCut, (roofOff && c.zcut != null) ? c.zcut : 1e9);
+  gl.uniform1f(loc.rgb, c.rgb ? 1 : 0);
+  if (c.rgb) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, c.colorBuffer);
+    gl.enableVertexAttribArray(loc.aC);
+    gl.vertexAttribPointer(loc.aC, 3, gl.UNSIGNED_BYTE, true, 0, 0);
+  } else if (loc.aC >= 0) {
+    gl.disableVertexAttribArray(loc.aC);
+    gl.vertexAttrib3f(loc.aC, 0, 0, 0);
+  }
   gl.bindBuffer(gl.ARRAY_BUFFER, c.buffer);
   gl.enableVertexAttribArray(loc.aQ);
   gl.vertexAttribPointer(loc.aQ, 3, gl.UNSIGNED_SHORT, false, 0, 0);
@@ -487,6 +556,9 @@ function setRoof(off) {
 }
 function syncRoof() {
   const c = CLOUDS[active], ok = c.zcut != null;
+  // 天井を切らない点群（--no-ceiling）では天井のボタンそのものを出さない
+  const roofGroup = root.querySelector('[data-pcv="roof"]').parentElement;
+  roofGroup.style.display = roofGroup.previousElementSibling.style.display = c.roof === false ? "none" : "";
   root.querySelectorAll('[data-pcv="roof"]').forEach((b) => {
     // 天井が検出できない点群ではボタンを使えなくする
     b.disabled = !ok;
@@ -503,8 +575,9 @@ function select(i) {
   const c = CLOUDS[i];
   [...tabs.children].forEach((b, j) => b.setAttribute("aria-pressed", String(j === i)));
   syncRoof();
-  q("ext").textContent = c.span.map((v) => v.toFixed(1)).join(" × ") + " m";
+  q("ext").textContent = c.span.map((v) => v.toFixed(1)).join(" × ") + " " + (c.unit || "m");
   q("zr").textContent = "Z " + c.zlo.toFixed(2) + " 〜 " + c.zhi.toFixed(2);
+  q("legend").style.display = c.rgb ? "none" : "";   // 色がファイルの色なら高さの凡例は出さない
   q("zlo").textContent = c.zlo.toFixed(1);
   q("zhi").textContent = c.zhi.toFixed(1);
   reset(view);
@@ -541,7 +614,7 @@ PAGE = """<!doctype html>
 </head>
 <body>
 <h1>__TITLE__</h1>
-<p class="sub">高さで色分け · 外部依存なし · オフラインで開ける</p>
+<p class="sub">__SUB__ · 外部依存なし · オフラインで開ける</p>
 __FRAGMENT__
 </body>
 </html>
@@ -554,12 +627,12 @@ def main() -> None:
             raise SystemExit(f"`ラベル=パス` の形で指定してください: {spec}")
         label, _, raw_path = spec.partition("=")
         path = Path(raw_path)
-        points = load_cloud(path, args.voxel, args.trim)
+        points, colors = load_cloud(path, args.voxel, args.trim, args.rgb)
         b64, scale, offset = quantize(points)
         low, high = points.min(axis=0), points.max(axis=0)
         # 天井を切る高さ。屋内地図を上や斜めから見ると不透明な天井が全部を覆うので、
         # ビューア側で既定で切れるようにしておく（点は残すので後から戻せる）。
-        zcut = detect_ceiling(points)
+        zcut = None if args.no_ceiling else detect_ceiling(points)
         ncut = int((points[:, 2] <= zcut).sum()) if zcut is not None else len(points)
         entries.append({
             "name": label,
@@ -572,9 +645,14 @@ def main() -> None:
             "zhi": float(np.percentile(points[:, 2], 98)),
             "zcut": zcut,
             "ncut": ncut,
+            "roof": not args.no_ceiling,
+            "tight": args.tight,
+            "unit": args.unit,
+            "rgb": (base64.b64encode(np.ascontiguousarray(colors).tobytes()).decode("ascii")
+                    if colors is not None else None),
         })
-        cut = (f" / 天井 Z={zcut:+.2f} で切ると {ncut:,} 点"
-               if zcut is not None else " / 天井は検出できず")
+        cut = (f" / 天井 Z={zcut:+.2f} で切ると {ncut:,} 点" if zcut is not None
+               else " / 天井は切らない" if args.no_ceiling else " / 天井は検出できず")
         print(f"[html] {label}: {path.name} -> {len(points)} 点 "
               f"({len(b64) / 1e6:.1f} MB の base64){cut}")
 
@@ -583,7 +661,9 @@ def main() -> None:
         html = fragment
     else:
         title = args.title or args.output.stem
+        sub = "点の色はファイルの色" if args.rgb else "高さで色分け"
         html = (PAGE.replace("__TITLE__", title)
+                    .replace("__SUB__", sub)
                     .replace("__FRAGMENT__", fragment))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(html, encoding="utf-8")

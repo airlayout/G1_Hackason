@@ -20,8 +20,10 @@ from __future__ import annotations
 import argparse
 import collections
 import dataclasses
+import datetime
 import os
 import pathlib
+import re
 import sys
 import time
 
@@ -43,6 +45,9 @@ GATE_LONG_SIDE = 320
 MIN_MEAN_BRIGHTNESS = 25.0  # 0..255
 MIN_GATE_CORNERS = 60  # 長い辺 320 に縮めた画の角の数
 VIDEO_SUFFIXES = {".mp4", ".mkv", ".mov", ".webm", ".avi"}
+# MediaMTX の録画の名前（start_multicam.sh の recordPath: %path_%Y%m%d_%H%M%S_%f）。録り始めの時刻が入っている
+RECORDING_NAME = re.compile(r"_(\d{8})_(\d{6})_(\d{6})$")
+GROWTH_PTS_STRIDE = 2  # growth.npz に入れる点の間引き（縦横 2 つおき。キーフレーム 1 枚 約 2 万点）
 
 
 def parse_args() -> argparse.Namespace:
@@ -96,6 +101,28 @@ def source_name(src: str) -> str:
     return pathlib.Path(src.rstrip("/")).stem if "://" not in src else src.rstrip("/").rsplit("/", 1)[-1]
 
 
+def recording_start(path: str) -> float | None:
+    """MediaMTX の録画の名前（cam1_20261201_083230_041092.mp4）から録り始めの時刻（秒）。名前が違えば None"""
+    m = RECORDING_NAME.search(pathlib.Path(path).stem)
+    if m is None:
+        return None
+    dt = datetime.datetime.strptime("".join(m.groups()), "%Y%m%d%H%M%S%f")
+    return dt.timestamp()
+
+
+def recording_offsets(sources: list[str]) -> list[float]:
+    """録画どうしの録り始めのずれ（いちばん早い録画を 0 とした秒）。名前から読めない源があれば全部 0。
+
+    2 台の送信の開始は手で押すのでずれる（12-01: Pixel が iPhone より 17 秒早い）。録画をどちらも 0 秒から
+    流すと、2 台が実際と違う時刻で並び、「同じ所を写して合流」も「もう一方の最新キーフレームで再測位」も崩れる
+    """
+    starts = [recording_start(s) if pathlib.Path(s).suffix.lower() in VIDEO_SUFFIXES else None for s in sources]
+    if any(s is None for s in starts):
+        return [0.0] * len(sources)
+    t0 = min(starts)
+    return [s - t0 for s in starts]
+
+
 # ---------------------------------------------------------------- 取り込み口
 
 
@@ -124,10 +151,11 @@ class LiveFeed:
 class VideoFeed:
     """録画を ffmpeg で順に読む（途中で解像度が変わる iPhone の録画も読める。video_file.py）。
 
-    realtime なら生の流れと同じく、壁の時計に合わせて間に合わないこまを捨てる。そうでなければ stride おきに全部
+    realtime なら生の流れと同じく、壁の時計に合わせて間に合わないこまを捨てる。そうでなければ stride おきに全部。
+    返す時刻には offset（いちばん早い録画からの録り始めのずれ）を足す。2 台の時刻が実際の並びになる
     """
 
-    def __init__(self, path: str, realtime: bool, stride: int, max_frames: int) -> None:
+    def __init__(self, path: str, realtime: bool, stride: int, max_frames: int, offset: float = 0.0) -> None:
         from rtsp_grabber import SourceStats
         from video_file import FfmpegVideoReader
 
@@ -135,11 +163,23 @@ class VideoFeed:
         self.realtime = realtime
         self.stride = max(1, stride)
         self.limit = max_frames if max_frames > 0 else None
+        self.offset = float(offset)
         self.used = 0
         self.wall0: float | None = None
-        self.ahead = None  # 生と同じ速さで読むとき、まだ時刻の来ていない次のこま
+        self.ahead = None  # まだ渡していない次のこま（生と同じ速さなら時刻の来ていないこま・順に回すなら覗いたこま）
         self.stats = SourceStats()
         self.stats.last_shape = tuple(self.reader.out_wh[::-1])
+
+    def _read(self):
+        nxt = self.ahead if self.ahead is not None else self.reader.read()
+        self.ahead = None
+        return nxt
+
+    def next_t(self) -> float | None:
+        """次に渡すこまの時刻（offset 込み）。読み終わっていれば None。順に回すときに 2 台の順を決める"""
+        if self.ahead is None:
+            self.ahead = self.reader.read()
+        return None if self.ahead is None else self.ahead[0] + self.offset
 
     def ended(self) -> StopIteration:
         """読み終わりの知らせ（何こま目で、ffmpeg がどう終わったか）"""
@@ -160,13 +200,12 @@ class VideoFeed:
             target = now - self.wall0
             item = None
             while True:
-                nxt = self.ahead if self.ahead is not None else self.reader.read()
-                self.ahead = None
+                nxt = self._read()
                 if nxt is None:
                     if item is not None:
                         break  # 最後のこまは渡す。終わりは次に呼ばれたときに知らせる
                     raise self.ended()
-                if nxt[0] > target:
+                if nxt[0] + self.offset > target:
                     self.ahead = nxt
                     break
                 item = nxt
@@ -174,12 +213,12 @@ class VideoFeed:
                 return None
         else:
             for _ in range(self.stride):
-                item = self.reader.read()
+                item = self._read()
                 if item is None:
                     raise self.ended()
         self.used += 1
         self.stats.received = self.reader.n
-        return item
+        return item[0] + self.offset, item[1]
 
     def close(self) -> None:
         self.reader.close()
@@ -197,6 +236,11 @@ class DatasetFeed:
         self.i = 0
         self.limit = max_frames if max_frames > 0 else None
 
+    def next_t(self) -> float | None:
+        if self.i >= len(self.ds) or (self.limit is not None and self.i >= self.limit):
+            return None
+        return float(self.ds.get_timestamp(self.i))
+
     def poll(self):
         if self.i >= len(self.ds) or (self.limit is not None and self.i >= self.limit):
             raise StopIteration
@@ -209,12 +253,31 @@ class DatasetFeed:
         pass
 
 
-def make_feed(src: str, args):
+def make_feed(src: str, args, offset: float = 0.0):
     if src.startswith(("rtsp://", "rtsps://")):
         return LiveFeed(src)
     if pathlib.Path(src).suffix.lower() in VIDEO_SUFFIXES:
-        return VideoFeed(src, args.realtime, args.stride, args.max_frames)
+        return VideoFeed(src, args.realtime, args.stride, args.max_frames, offset)
     return DatasetFeed(src, args.stride, args.max_frames)
+
+
+def earliest_camera(cams: list) -> object | None:
+    """録画を順に回すとき、次のこまの時刻がいちばん早いカメラ（読み終わったカメラは ended にする）。
+
+    前は 2 台を 1 こまずつ交互に回したので、録り始めがずれた録画では片方が実際より先へ進んだ
+    """
+    best, best_t = None, float("inf")
+    for cam in cams:
+        if cam.ended:
+            continue
+        t = cam.feed.next_t()
+        if t is None:
+            continue  # 終わりは poll が知らせる（StopIteration）。ここでは選ばない
+        if t < best_t:
+            best, best_t = cam, t
+    if best is None:
+        return next((c for c in cams if not c.ended), None)  # 残りは読み終わり。poll で終わりを知らせさせる
+    return best
 
 
 # ---------------------------------------------------------------- カメラごとの状態（主のプロセスだけが持つ）
@@ -281,6 +344,8 @@ class MultiCamSlam:
         self.lost_all_since: float | None = None
         self.resets = 0
         self.t_first: float | None = None  # 最初のこまを受けた時刻（速さのまとめに使う）
+        self.growth = ctx.GrowthLog()  # 地図がたまっていく様子（保存で growth.npz。render_growth.py の元）
+        self.t_latest = float("-inf")  # 受けたこまのいちばん新しい時刻（録画なら録画の中・生なら受けた時刻）
 
     # ---- 地図の箱と後ろのプロセス
 
@@ -334,6 +399,7 @@ class MultiCamSlam:
         self.backend = self.start_backend()
         self.resets += 1
         self.lost_all_since = None
+        self.growth.clear()  # 捨てた地図の様子は動画に描かない
         note = f"map reset #{self.resets} ({why})"
         self.ctx.status["note"] = note
         print(f"[SLAM] 地図を作り直す: {note}", flush=True)
@@ -458,13 +524,33 @@ class MultiCamSlam:
         elif self.args.reset_large_s > 0 and lost >= self.args.reset_large_s:
             self.reset_map(f"all phones lost {lost:.0f}s")
 
+    def record_growth(self, t: float) -> None:
+        """一定の間隔で、全部のキーフレームの姿勢と各カメラの状態を写す（growth.npz）"""
+        self.t_latest = max(self.t_latest, t)
+        if self.ref_hw is None or not self.growth.due(self.t_latest):
+            return
+        kf = self.keyframes
+        with kf.lock:
+            n = int(kf.n_size.value)
+            poses = kf.T_WC[:n, 0].cpu().numpy()
+        modes = np.array([int(self.states.get_camera_mode(cam.idx).value) for cam in self.cams])
+        self.growth.add(self.t_latest, poses, modes)
+
+    def poll_order(self) -> list[Cam]:
+        """この回に見るカメラ。録画を順に回すときは、次のこまがいちばん早い 1 台だけ（録り始めのずれを保つ）"""
+        if not all(cam.offline and hasattr(cam.feed, "next_t") for cam in self.cams):
+            return self.cams
+        ready = [cam for cam in self.cams if not (self.ref_hw is not None and self.reloc_pending[cam.idx])]
+        pick = earliest_camera(ready)
+        return [] if pick is None else [pick]
+
     # ---- 主ループ
 
     def run(self, stop, viz) -> None:
         last_log = time.time()
         while not stop.stop:
             got = False
-            for cam in self.cams:
+            for cam in self.poll_order():
                 if cam.ended:
                     continue
                 if cam.offline and self.ref_hw is not None and self.reloc_pending[cam.idx]:
@@ -496,6 +582,7 @@ class MultiCamSlam:
                     cam.used += 1
                     cam.stamps.append(time.time())
                 self.update_status(cam)
+                self.record_growth(t)
             if all(cam.ended for cam in self.cams):
                 break
             if self.ref_hw is not None:
@@ -526,7 +613,7 @@ class MultiCamSlam:
         secs = max(time.time() - self.t_first, 1e-6)
         return "・".join(f"{c.name} 使った {c.used}/受けた {c.received}（{c.used / secs:.1f} fps）" for c in self.cams) + f"・{secs:.0f} 秒"
 
-    def save(self, save_dir: pathlib.Path) -> None:
+    def save(self, save_dir: pathlib.Path, sources: list[str], offsets: list[float]) -> None:
         if self.ref_hw is None or len(self.keyframes) == 0:
             return
         c = self.ctx
@@ -535,6 +622,11 @@ class MultiCamSlam:
         n = c.save_map_with_conf(save_dir, self.keyframes, self.args.conf_thresh)
         print(f"[SLAM] 保存した: {save_dir}（{'・'.join(p.name for p in paths)}・map.ply {n:,} 点（確からしさ入り）・"
               f"キーフレーム {len(self.keyframes)}）", flush=True)
+        self.record_growth(self.t_latest + self.growth.period_s)  # 終わりの全体の最適化の後の姿勢も 1 枚
+        static = c.keyframe_static(self.keyframes, self.timestamps, GROWTH_PTS_STRIDE)
+        meta = {"names": names, "sources": sources, "offsets": offsets, "live": not any(cam.offline for cam in self.cams)}
+        c.save_growth(save_dir / "growth.npz", self.growth, static, meta)
+        print(f"[SLAM] 保存した: growth.npz（姿勢の写し {len(self.growth.times)} 枚・地図がたまる動画は render_growth.py）", flush=True)
 
 
 class Ctx:
@@ -551,6 +643,7 @@ class Ctx:
         from mast3r_slam.mast3r_utils import load_mast3r, mast3r_inference_mono, resize_img
         from mast3r_slam.tracker import FrameTracker
 
+        from growth_log import GrowthLog, keyframe_static, save_growth
         from multicam_core import CamKeyframes, identity_pose, run_backend_multicam, save_camera_trajs, save_map_with_conf
 
         mp.set_start_method("spawn")
@@ -566,6 +659,7 @@ class Ctx:
         self.CamKeyframes, self.identity_pose = CamKeyframes, identity_pose
         self.run_backend_multicam, self.save_camera_trajs = run_backend_multicam, save_camera_trajs
         self.save_map_with_conf = save_map_with_conf
+        self.GrowthLog, self.keyframe_static, self.save_growth = GrowthLog, keyframe_static, save_growth
         self.device = "cuda:0"
         self.manager = mp.Manager()
         self.model = None
@@ -633,7 +727,10 @@ def main() -> None:
         print(f"[SLAM] MASt3R に渡す画の長い辺は {args.img_size}", flush=True)
     ctx.model = ctx.load_mast3r(device=ctx.device)
     ctx.model.share_memory()
-    cams = [Cam(i, name, make_feed(src, args)) for i, (name, src) in enumerate(zip(names, sources))]
+    offsets = recording_offsets(sources)
+    if any(offsets):
+        print("[SLAM] 録画の録り始めのずれ（名前の時刻から）: " + "・".join(f"{n} +{o:.2f} 秒" for n, o in zip(names, offsets)), flush=True)
+    cams = [Cam(i, name, make_feed(src, args, off)) for i, (name, src, off) in enumerate(zip(names, sources, offsets))]
     for cam in cams:
         cam.offline = isinstance(cam.feed, DatasetFeed) or (isinstance(cam.feed, VideoFeed) and not args.realtime)
     print("[SLAM] カメラ: " + "・".join(f"{c.name}={s}" for c, s in zip(cams, sources)), flush=True)
@@ -645,7 +742,7 @@ def main() -> None:
         if slam.ref_hw is not None:
             slam.stop_backend()
             if args.save_dir:
-                slam.save(pathlib.Path(args.save_dir).expanduser().resolve())
+                slam.save(pathlib.Path(args.save_dir).expanduser().resolve(), sources, offsets)
         ctx.status["stop"] = True
         if viz is not None:
             viz.stop()
