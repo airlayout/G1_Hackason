@@ -62,7 +62,16 @@ bt_navigator:
     # このパスは run_nav2.sh が起動時に実際の場所へ書き換える
     # （Nav2 は設定内の環境変数を展開しないため絶対パスが必要）。
     # 直接 nav2.yaml を指定して起動する場合はここを自分で直すこと。
-    default_nav_to_pose_bt_xml: /home/devuser/isaac_dev/G1/IsaacSim_Env/config/navigate_g1.xml
+    # ⚠️ **実機と共有している 1 本を指す**（2026-09-09 に統合）。
+    # もとはここに IsaacSim_Env/config/navigate_g1.xml があったが、あれは
+    # WouldAPlannerRecoveryHelp / error_code_id を使う **Jazzy 専用**で実機（Humble）に
+    # 載らなかった。実機コンテナで数えたら食い違いはその 1 系統だけで、他の 12 ノードは
+    # 両方に在ったので、共通部分だけで書き直して共有することにした。
+    # ⚠️ **この XML に Jazzy 専用のノードやポートを足さないこと。** 足した瞬間に実機で
+    # BT の読み込みごと失敗する（error_code 2 = FAILED_TO_LOAD_BEHAVIOR_TREE）。
+    # ⚠️ 旧ファイルは Jazzy での読み込みを確認できるまで消さずに残してある
+    # （.200 が 2026-09-09 時点でネットワークに居ないため未検証。1 行戻せば元に戻る）。
+    default_nav_to_pose_bt_xml: /home/devuser/isaac_dev/G1/Navigation/nav2/navigate_g1.xml
     default_nav_through_poses_bt_xml: /home/devuser/isaac_dev/G1/IsaacSim_Env/config/navigate_through_poses_g1.xml
 controller_server:
   ros__parameters:
@@ -153,7 +162,18 @@ global_costmap:
       robot_base_frame: base_link
       update_frequency: 1.0
       publish_frequency: 1.0
-      resolution: 0.05
+      # 事前地図と同じ 0.1 m にする。0.05 では情報が増えないのにセル数が 4 倍
+      # （実測地図 780x431 で 1 枚 1.34 MB）になる。実機側の
+      # Navigation/nav2/g1_nav2.yaml も 0.10 を使っている。
+      resolution: 0.1
+      # ⚠️ 既定の false では /global_costmap/costmap に**部分更新しか出ない**。
+      # 後から購読しても transient_local のキャッシュが無く、
+      # /global_costmap/costmap_updates だけが届いてフル版は 30 秒待っても
+      # 来ない（解像度を 0.05 → 0.1 に落としても同じだったので、大きさの
+      # 問題ではない）。ローカルは rolling window で原点が毎周期変わるため
+      # フル版が出るので、この症状はグローバル側にだけ出る。
+      # check_planning.py の「機体セルのコスト」も RViz の表示もこれが要る。
+      always_send_full_costmap: true
       robot_radius: 0.25
       transform_tolerance: 1.0
       track_unknown_space: false
@@ -189,13 +209,40 @@ planner_server:
   ros__parameters:
     use_sim_time: true
     expected_planner_frequency: 1.0
+    # 既定は GridBased（NavFn）のまま。Smac2D / ThetaStar は planner_id で選ぶ
+    # 予備プランナ（2026-09-09 プランナ比較のため追加。実機の g1_nav2.yaml の
+    # Smac2D ブロックと同一パラメータ）。
+    #   使うとき: check_navigation.py --planner-id Smac2D / ThetaStar
     planner_plugins:
     - GridBased
+    - Smac2D
+    - ThetaStar
     GridBased:
       plugin: nav2_navfn_planner::NavfnPlanner
       tolerance: 0.5
       use_astar: false
       allow_unknown: true
+    Smac2D:
+      plugin: nav2_smac_planner::SmacPlanner2D
+      tolerance: 0.5
+      allow_unknown: true
+      max_iterations: 1000000
+      max_on_approach_iterations: 1000
+      max_planning_time: 10.0
+      cost_travel_multiplier: 2.0
+      use_final_approach_orientation: false
+      smoother:
+        max_iterations: 1000
+        w_smooth: 0.3
+        w_data: 0.2
+        tolerance: 1.0e-10
+    ThetaStar:
+      plugin: nav2_theta_star_planner::ThetaStarPlanner
+      how_many_corners: 8
+      w_euc_cost: 1.0
+      w_traversal_cost: 2.0
+      allow_unknown: true
+      use_final_approach_orientation: false
 behavior_server:
   ros__parameters:
     use_sim_time: true

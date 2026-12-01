@@ -5,6 +5,7 @@ Warehouse シーンに G1 を配置し、キーボードからの速度コマン
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
 
@@ -30,6 +31,38 @@ WAREHOUSE_USD: str = "/Isaac/Environments/Simple_Warehouse/full_warehouse.usd"
 # 10Hz に間引く（実機の 2D LiDAR も 10〜20Hz 程度）。
 SCAN_PUBLISH_EVERY: int = 5  # 50Hz / 5 = 10Hz
 
+# 描画（sim.render() と Kit の UI 更新）を何制御周期ごとに行うか。
+#
+# ## なぜ間引くのか（2026-09-09 の実測）
+#
+# 以前は**制御周期ごと（50Hz）に毎回描画していた**。その状態の実時間比は
+# **0.39x**（19.3 step/s。実時間には 50 step/s が要る）で、壁時計で測った
+# 走行時間が機体の体感時間の 2.6 倍に出ていた。GPU 73 % / CPU 1.9 コア
+# （20 コアのうち）で**どの資源も飽和しておらず**、GPU 待ちと CPU 待ちを
+# 交互に繰り返す直列化が律速だった。
+#
+# 描画を 50Hz で回す必要は無い:
+#   - 人が見るには 10Hz で足りる
+#   - **LiDAR は MultiMeshRayCaster（メッシュへのレイキャスト）なので描画に依存しない**
+#   - カメラは --enable_cameras を付けたときだけ構築される
+#
+# ⚠️ カメラを使うときは描画が必要なので、その更新周期には必ず描画する（下の need_render）。
+# ⚠️ Kit の UI 更新（キーボード入力の処理）も同じ周期になる。10Hz あれば操作できる。
+#
+# ## 実測（2026-09-09、RTX 5060 Ti / Core Ultra 7 265F、同じシーン）
+#
+#   G1_RENDER_EVERY |  実時間比 | step/s（実時間には 50 が必要）
+#   ----------------|-----------|------------------------------
+#   1（従来）        |   0.39x   |  19.3
+#   5               |   0.84x   |  41.8
+#   10（既定）       | 0.96〜1.00x |  48〜50   ← ほぼ実時間
+#
+# **描画が律速の全てだった。** 既定を 10（5Hz）にしてある。
+# ⚠️ 5Hz は人の目にはやや粗い。滑らかに見たいときは G1_RENDER_EVERY=2〜5 にする
+#    （そのぶん遅くなるが、記録に sim 時刻が入るので計測値は正しく出る）。
+# G1_RENDER_EVERY で上書きできる（1 なら従来どおり毎周期）。
+RENDER_EVERY: int = max(1, int(os.environ.get("G1_RENDER_EVERY", "10")))  # 50Hz / 10 = 5Hz
+
 # ROS 経由の指令の 1 周期あたり最大変化量。
 # 50Hz なので 0.02 は 1 秒で 1.0 m/s の加速に相当する。
 # 実測で vx=0.5 -> 0 の急変により転倒したため制限する。
@@ -44,6 +77,11 @@ class RunnerConfig:
 
     # Warehouse を使うか（False なら平地のみ）
     use_warehouse: bool = True
+    # 実測地図から生成した障害物メッシュ USD（例: UiS_room_v3）。
+    # 指定時は Warehouse の代わりにこれを /World/Warehouse へ読み込み、
+    # 床は別途平地（GroundPlaneCfg）を敷く（このメッシュは障害物のみで床を含まない）。
+    # use_warehouse より優先される。
+    scene_usd_path: str = ""
     # G1 のスポーン位置 (x, y)
     spawn_xy: tuple[float, float] = (0.0, 0.0)
     device: str = "cuda:0"
@@ -52,8 +90,18 @@ class RunnerConfig:
     # 頭部カメラを搭載するか。Isaac Sim 起動時に --enable_cameras が
     # 無いとカメラ拡張が読み込まれず構築できないため、その状態と連動させる。
     enable_camera: bool = False
-    # 速度指令の供給源: "keyboard" / "patrol"（自動巡回） / "ros"（Nav2）
+    # ビューアのカメラを G1 に追従させるか（既定は起動時の固定カメラのまま）。
+    # 長い距離を歩かせると固定カメラでは画角から出てしまうため、
+    # デモの録画や見せる用途で使う。物理には影響しない（描画だけ）。
+    follow_camera: bool = False
+    # 追従カメラの位置。ロボットからの相対 (dx, dy, dz)。
+    follow_camera_offset: tuple[float, float, float] = (-4.0, -4.0, 3.0)
+    # 速度指令の供給源:
+    #   "keyboard" / "patrol"（自動巡回） / "ros"（Nav2） /
+    #   "goto"（座標を1つ渡して障害物回避なしで直進、Nav2 不要）
     command_source: str = "keyboard"
+    # command_source="goto" のときの目標座標 (x, y) [m]
+    goto_xy: tuple[float, float] = (0.0, 0.0)
     # 自動巡回の乱数種（再現性のため）
     patrol_seed: int = 0
     # この制御ステップ数で自動終了する（0 なら無制限）。
@@ -81,6 +129,7 @@ class G1TwinRunner:
         self._lidar = None
         self._ros = None
         self._patrol = None
+        self._goto = None
         # 頭部カメラ（常時搭載。現時点では配信・利用はしていない）
         self._camera = None
         # 直近の LiDAR スキャン（間引くため前回値を保持する）
@@ -103,19 +152,31 @@ class G1TwinRunner:
         from isaaclab.assets import Articulation
         from isaaclab_assets.robots.unitree import G1_CFG
 
+        from .offline_assets import localize
+
         assets_root = NUCLEUS_ASSET_ROOT_DIR
         if not assets_root:
             raise RuntimeError(
                 "[G1] アセットサーバーに接続できません。ネットワーク接続を確認してください。"
             )
 
-        if self._config.use_warehouse:
+        if self._config.scene_usd_path:
+            # 実測地図から生成した障害物メッシュ（床を含まないので別途平地を敷く）
+            add_reference_to_stage(
+                usd_path=self._config.scene_usd_path, path="/World/Warehouse"
+            )
+            ground = sim_utils.GroundPlaneCfg()
+            ground.usd_path = localize(ground.usd_path)
+            ground.func("/World/GroundPlane", ground)
+            print(f"[OK] 実測地図シーンを読み込みました: {self._config.scene_usd_path}")
+        elif self._config.use_warehouse:
             warehouse_path = assets_root + WAREHOUSE_USD
             add_reference_to_stage(usd_path=warehouse_path, path="/World/Warehouse")
             print(f"[OK] Warehouse シーンを読み込みました: {warehouse_path}")
         else:
             # 平地のみ
             ground = sim_utils.GroundPlaneCfg()
+            ground.usd_path = localize(ground.usd_path)
             ground.func("/World/GroundPlane", ground)
             print("[OK] 平地を生成しました")
 
@@ -126,6 +187,7 @@ class G1TwinRunner:
         # G1 を配置
         x, y = self._config.spawn_xy
         robot_cfg = G1_CFG.replace(prim_path="/World/G1")
+        robot_cfg.spawn.usd_path = localize(robot_cfg.spawn.usd_path)
         robot_cfg.init_state = robot_cfg.init_state.replace(pos=(x, y, SPAWN_HEIGHT))
         self._robot = Articulation(robot_cfg)
         print(f"[OK] G1 を配置しました: pos=({x}, {y}, {SPAWN_HEIGHT})")
@@ -142,12 +204,15 @@ class G1TwinRunner:
         if self._config.enable_ros:
             from .lidar import G1Lidar
 
-            # 平地のときは Warehouse が無いので地面を raycast 対象にする
-            mesh_paths = (
-                ["/World/Warehouse"]
-                if self._config.use_warehouse
-                else ["/World/GroundPlane"]
-            )
+            # 平地のときは Warehouse が無いので地面を raycast 対象にする。
+            # 実測地図シーンは障害物メッシュ（Warehouse パス）と平地の
+            # 両方に当たる必要がある（障害物メッシュ自体は床を含まないため）。
+            if self._config.scene_usd_path:
+                mesh_paths = ["/World/Warehouse", "/World/GroundPlane"]
+            elif self._config.use_warehouse:
+                mesh_paths = ["/World/Warehouse"]
+            else:
+                mesh_paths = ["/World/GroundPlane"]
             self._lidar = G1Lidar(
                 robot_prim_path="/World/G1", mesh_prim_paths=mesh_paths
             )
@@ -170,6 +235,13 @@ class G1TwinRunner:
 
         self._patrol = AutoPatrol(seed=self._config.patrol_seed)
         print("[OK] 自動巡回モードで動作します")
+
+    def start_goto(self) -> None:
+        """座標指定の直進モードを開始する（Nav2 不要、障害物回避なし）。"""
+        from .goto import GotoController
+
+        self._goto = GotoController(self._config.goto_xy)
+        print("[OK] 座標指定モードで動作します")
 
     # ------------------------------------------------------------------
     # 観測の構築
@@ -329,6 +401,15 @@ class G1TwinRunner:
             if self._camera is not None and self._step_count % SCAN_PUBLISH_EVERY == 0:
                 self._camera.update(CONTROL_DT * SCAN_PUBLISH_EVERY)
 
+            # ビューアのカメラを G1 に追従させる（描画だけ。物理には触らない）。
+            # 毎ステップ呼ぶと描画が重くなるので LiDAR と同じ 10Hz に間引く。
+            if self._config.follow_camera and self._step_count % SCAN_PUBLISH_EVERY == 0:
+                pos = wp.to_torch(self._robot.data.root_pos_w)[0]
+                px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+                dx, dy, dz = self._config.follow_camera_offset
+                sim.set_camera_view(eye=(px + dx, py + dy, pz + dz),
+                                    target=(px, py, pz + 0.3))
+
             # 速度指令の供給源を選ぶ
             if self._patrol is not None and scan is not None:
                 # 自動巡回: LiDAR を見て自分で進路を決める。
@@ -340,6 +421,18 @@ class G1TwinRunner:
                     float(position[0]), float(position[1])
                 )
                 self._sink.send(self._patrol.step(scan))
+            elif self._goto is not None:
+                # 座標指定の直進（Nav2 不要、障害物回避なし）。
+                # 急停止で姿勢を崩さないよう、ros 経路と同じ rate limit を通す。
+                from .ros_bridge import quat_xyzw_to_yaw
+
+                pos = wp.to_torch(self._robot.data.root_pos_w)[0]
+                quat = wp.to_torch(self._robot.data.root_quat_w)[0]
+                yaw = quat_xyzw_to_yaw(
+                    float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])
+                )
+                target = self._goto.step(float(pos[0]), float(pos[1]), yaw)
+                self._sink.send(self._rate_limit(target))
             elif self._config.command_source == "ros" and self._ros is not None:
                 # Nav2 からの /cmd_vel。後退はポリシーが転倒するため許可しない。
                 received = self._ros.latest_command
@@ -376,7 +469,15 @@ class G1TwinRunner:
             # 物理は 200Hz で decimation 回進める
             for _ in range(DECIMATION):
                 sim.step(render=False)
-            sim.render()
+            # 描画は RENDER_EVERY 周期に間引く（既定 10Hz）。毎周期描くと
+            # 実時間比が 0.39x まで落ちる（RENDER_EVERY のコメント参照）。
+            # ⚠️ カメラを使うときはその更新周期に描画が必要。
+            need_render = (self._step_count % RENDER_EVERY == 0) or (
+                self._camera is not None
+                and self._step_count % SCAN_PUBLISH_EVERY == 0
+            )
+            if need_render:
+                sim.render()
             self._robot.update(CONTROL_DT)
 
             # ROS へ配信する（odom は毎周期、scan は間引く）
@@ -387,7 +488,9 @@ class G1TwinRunner:
 
             # Kit の UI イベント（キーボード入力を含む）を処理する。
             # これを呼ばないとキーボードのコールバックが発火せず操作できない。
-            simulation_app.update()
+            # 描画と同じ周期に間引く（既定 10Hz。キーボード操作には十分）。
+            if need_render:
+                simulation_app.update()
 
             self._step_count += 1
             # 最初の数ステップは必ず出力してループ突入を確認できるようにする

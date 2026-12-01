@@ -65,6 +65,24 @@ Mapping/real/vendor/
 Mapping/real/DepthCamera_*.json
 Mapping/real/DepthCapture_*.png
 
+# デモ機ごとの Teleop 設定（NIC 名・IP・機体構成）。環境ごとに違うので追跡しない。
+# 雛形は Teleop/vendor/g1-starter-kit/config/g1.env.example、
+# 中身の説明と OMEN の値は Teleop/config/README.md にある。
+Teleop/config/g1.env.omen
+
+# デモ機ごとの上書き設定（Demo/lib.sh が最後に読む）
+Demo/demo.env
+
+# macOS
+.DS_Store
+
+# up.sh が書く実行時の目印（記録の回収に使う）
+Mapping/real/quickstart/live/.last_run
+
+# 指紋（UpDown-SC）の外部クローンと地図ごとの台帳（setup.sh / initial_pose.sh が作り直す）
+Mapping/real/quickstart/fingerprint/.updown-sc/
+Mapping/real/quickstart/fingerprint/cache/
+
 # nav2_stable: 点群→占有格子ツール専用venv(pip installで再生成できる。open3d同梱で1.8GB超)
 Navigation/nav2_stable/tools/pointcloud_to_occupancy_grid/.venv/
 # nav2_stable: ビルド成果物(colcon build / cmake で再生成できる)

@@ -2,8 +2,13 @@
 #
 # ## この設定が前提にしているもの
 #
-# - TF は `odom_to_tf.py --nav2-frames` が出す（map -> odom は恒等、odom -> base_link は
-#   内蔵SLAM の /unitree/slam_mapping/odom）。G1 は /tf を一切出さないので必須
+# - TF は 2 つで作る（2026-09-09 に実機で通した構成。段 A）。G1 は /tf を一切出さない:
+#     `odom_to_tf.py --nav2-frames --static-only` … map -> odom（恒等）と
+#                                                   base_link -> livox_frame（実測）
+#     MOLA-LO（rep105:=False）              … map -> base_link を毎スキャン
+#   odom -> base_link は TF が odom -> map -> base_link を辿って合成する。
+#   ⚠️ **内蔵SLAM の /unitree/slam_mapping/odom は使わない**（純正 SLAM を起こさないので
+#   配信されない。歩行中に roll/pitch が中央値 10.5° 狂うのが元々の理由）
 # - 障害物は生 LiDAR `/utlidar/cloud_livox_mid360` から取る。
 #   **地図点群 /unitree/slam_mapping/points は header.stamp=0 なので使えない**
 #   （コストマップはメッセージ時刻で TF を引くため）
@@ -11,10 +16,38 @@
 #
 # ## 値の根拠と未確定なところ
 #
-# - `robot_radius` は**仮**。G1 の肩幅から 0.35m と置いた。実測で詰めること
+# - `robot_radius` は 0.30m。2026-09-07 に**地図の連結性を測って決めた**。
+#   0.35m だと機体の居る島が 11,157 セルに孤立し、主要な通行領域（203,611 セル）から
+#   切り離される（機体位置の静的地図クリアランスが 0.36m で閾値の際だった）。
+#   0.30m 以下なら地図全体（約 2,215 m^2）が 1 つに繋がる。
+#   G1 の肩幅は約 0.45m ＝ 必要半径 0.23m なので 0.30m でも 3 割の余裕がある
 # - 速度上限は**安全側の仮値**。公式の速度域は Go2/Go2_W 用（0.2〜0.8 m/s）しか無く、
 #   二足の G1 で同じ保証は無い。実機で下から上げて決める
 # - `obstacle_max_range` は 2.0m。OctoMap の掃引で maxRange 2m が誤除去最少だった
+#
+# ## ⚠️⚠️ 2026-09-08: **経路が引けない主因はこのファイルではない。地図である**
+#
+# 再生でこのファイルの設定を検証したところ（段 B。実機不要）、
+# **機体セルは静的地図 `/map` でも local costmap でも常に 0（自由）なのに、
+# global costmap だけが 0 と 99 を行き来し、planner が 10 回中 6 回失敗した。**
+# 機体の周り ±0.60 m に致死セルが 1〜5 個あり、その膨張が機体を囲んでいた。
+#
+# 原因を地図と軌跡だけで測った（ROS 不要・2 分）:
+#
+#   nav_map.pgm の占有セルまでの距離を、**機体が実際に歩いた軌跡の全 5,670 点**で測る
+#     中央値 0.200 m / 25%分位 0.100 m / 5%分位 0.000 m
+#     → **軌跡の 73.1% が占有セルから 0.30 m 未満**（robot_radius 0.30 の内接円に触る）
+#
+# つまり**事前地図が自分の歩いた道を塞いでいる。** planner や robot_radius の
+# 調整では直らない（0.35 なら 77.3%、0.45 なら 86.2% と悪化するだけ）。
+#
+# **床が原因ではない。** 障害物帯の下端を 0.15 → 0.50 m まで上げても
+# 73.1% → 68.1% しか動かない（占有セルは 24,370 → 21,065）。
+# 0.15〜1.80 m の帯にある実体（追従者・家具）が軌跡沿いに焼き込まれている。
+# → **直すのは `pcd_to_occupancy.py` に食わせる点群**（動的点の除去）であって、
+#    このファイルの値ではない。だから 2026-09-08 は値を変えていない。
+#
+# 測り方: `quickstart/check_planning.py`（**1 回ごとに姿勢を読み直す**版）
 #   （2026-09-06 実測）ことに合わせた
 
 amcl:
@@ -28,9 +61,17 @@ bt_navigator:
     use_sim_time: true
     global_frame: map
     robot_base_frame: base_link
-    odom_topic: /unitree/slam_mapping/odom
+    odom_topic: /dog_odom
     bt_loop_duration: 10
     default_server_timeout: 20
+    # ⚠️ **Nav2 標準の BT では Smac2D を選べない。**
+    # navigate_to_pose_w_replanning_and_recovery.xml は planner_id="GridBased" が
+    # 直書きで PlannerSelector を持たない。/planner_selector へ発行しても
+    # 購読者が居ないので効かない（実機で確認: Unknown topic。2026-09-09）。
+    # navigate_g1.xml は Humble 用に作った差し替え（PlannerSelector 有り・既定 Smac2D、
+    # 復帰動作から BackUp を除去）。sim 側の同名ファイルは **Jazzy 専用なので流用できない。**
+    # パスはコンテナ内から見た形（nav_stack.sh が /work にリポジトリをマウントする）
+    default_nav_to_pose_bt_xml: /work/G1_Hackason/Navigation/nav2/navigate_g1.xml
 
 controller_server:
   ros__parameters:
@@ -40,19 +81,55 @@ controller_server:
     min_y_velocity_threshold: 0.02
     min_theta_velocity_threshold: 0.05
     failure_tolerance: 0.3
-    odom_topic: /unitree/slam_mapping/odom
+    # ⚠️ **`/unitree/slam_mapping/odom` は配信されていない**（純正 SLAM を起こさない構成。
+    # 2026-09-09 に実機で確認: hz が取れない）。指していると OdomSmoother が
+    # **速度を常に 0 と読む**ので、下の use_velocity_scaled_lookahead_dist が
+    # lookahead を min（0.4m）に張り付かせる。落ちないので気づきにくい。
+    # `/dog_odom` は G1 内蔵の状態推定で 1005 Hz で生きており twist に実データが入る。
+    # ⚠️ **使うのは twist だけ。** pose と frame（odom -> robot_center）は G1 内部の
+    # odom 系で、roll/pitch が静止中でも 10〜20° 狂う（測位を外で作り直している理由）。
+    # Nav2 が odom_topic から取るのは速度だけなので、これで筋は通る。
+    odom_topic: /dog_odom
     progress_checker_plugin: progress_checker
     goal_checker_plugins: [general_goal_checker]
     controller_plugins: [FollowPath]
 
     progress_checker:
-      plugin: nav2_controller::SimpleProgressChecker
-      required_movement_radius: 0.5
-      movement_time_allowance: 15.0
+      # ⚠️ **2026-09-13: SimpleProgressChecker から PoseProgressChecker に替えた。**
+      #
+      # 旧: SimpleProgressChecker は**並進しか数えない**（2026-09-09 に実機で踏んだ）。
+      # その場旋回は移動 0 m なので、**向きを直している間ずっと「進んでいない」**と判定される。
+      # 実測: ゴール位置は達成（残り 0.283 m < 許容 0.30 m）したのに向きが合わず、
+      # 旋回中に 0.5m/15s を満たせず失敗 → 復帰動作の Spin 90° が走り、
+      # 1.79 m のゴールで**累積 5.59 m・174°**回った。
+      #
+      # `PoseProgressChecker` は SimpleProgressChecker の派生で、
+      # **`required_movement_angle` だけ回れば「進んでいる」と数える**。
+      # ＝ 半径を下げる対症療法ではなく、**原因そのもの**に効く。
+      # Humble の nav2_controller に**既製で入っている**（plugins.xml に登録済み。
+      # 2026-09-13 に offline 再生で configure が通ることまで確認した）。
+      #
+      # ⚠️ **効果は実機で未検証**（段 1 / 2.3 の合否は「recoveries が 3 回とも 0」）。
+      # 戻すなら plugin を nav2_controller::SimpleProgressChecker に書き換えるだけでよい
+      # （required_movement_angle は無視される）。
+      plugin: nav2_controller::PoseProgressChecker
+      required_movement_radius: 0.15
+      movement_time_allowance: 25.0
+      # G1 の旋回は遅い。25 s の猶予の中で確実に超える角度にする（0.5 rad = 29°は厳しい）
+      required_movement_angle: 0.20   # 11.5°
     general_goal_checker:
       plugin: nav2_controller::SimpleGoalChecker
       xy_goal_tolerance: 0.30         # 二足なので厳しくしない
-      yaw_goal_tolerance: 0.35
+      # ⚠️ **2026-09-13: 0.35 → 3.15 に緩めた（＝ 最終の向きを問わない）。**
+      # RViz2 のクリック運用では操作者が向きまで指定したいとは限らず、
+      # 向きが合わないと**位置を達成しても未達**になって Spin 復帰を呼ぶ。
+      # 3.15 rad は shortest_angular_distance の最大 π(3.14159) より大きいので
+      # **必ず満たされる**。まず位置だけで通し、通ったら 0.79 rad(45°) に締める。
+      # ⚠️ 「向きも合わせたい」用途なら**この段を飛ばして 0.79 から始める**こと。
+      # ⚠️ 向きを恒久的に問わないなら nav2_controller::PositionGoalChecker が正道
+      #    （Humble に既製。xy_goal_tolerance と stateful だけを取る）。
+      #    段階的に締める余地を残すため、いまは SimpleGoalChecker のままにしてある。
+      yaw_goal_tolerance: 3.15
       stateful: true
 
     FollowPath:
@@ -71,8 +148,27 @@ controller_server:
       regulated_linear_scaling_min_radius: 0.9
       regulated_linear_scaling_min_speed: 0.15
       use_rotate_to_heading: true
-      rotate_to_heading_angular_vel: 0.5    # ⚠️ 仮
-      max_angular_accel: 1.0
+      rotate_to_heading_angular_vel: 0.5
+      # ⚠️⚠️ **1.0 にしてはいけない。指令が 0.1 rad/s に張り付いて機体が回らない。**
+      # 2026-09-17 の実機で踏んだ（3 m のゴールに 130 秒・経路長 9.7 m・回転 343.7 度）。
+      #
+      # RPP の `rotateToHeading` は指令をこう絞る:
+      #     指令 = clamp(rotate_to_heading_angular_vel,
+      #                  測定角速度 - max_angular_accel*dt,
+      #                  測定角速度 + max_angular_accel*dt)
+      # `dt` は 1/controller_frequency = 0.1 s。そして**測定角速度は 0 と読まれる** ——
+      # `min_theta_velocity_threshold: 0.05` が下回る値を 0 に丸めるため。
+      # ⇒ 1 回目の指令は `0 + 1.0*0.1` = **0.1 rad/s** にしかならない。
+      # ところが **0.1 rad/s では G1 が実際に回らない**（実測: 60 秒で yaw +0.02 度）。
+      # 回らない ⇒ 測定値は 0 のまま ⇒ 指令は 0.1 のまま、という**行き止まり**になる。
+      # 中継のログには `vx=+0.000 vy=+0.000 vyaw=+0.100` が 600 件並んだ。
+      #
+      # 5.0 なら 1 回目から `0 + 5.0*0.1` = 0.5 rad/s ＝ 設定値そのものが出る。
+      # **加速度の制限は velocity_smoother に任せる**（あちらは `max_accel` の
+      # theta が 1.0 rad/s² で、`feedback: OPEN_LOOP` ＝自分の前回出力を基準に
+      # 積むので**測定値に依存せず必ず立ち上がる**。0 → 0.5 rad/s に 0.5 秒）。
+      # 実機側にも G1 自身の加速度制限があるので二重の歯止めになる。
+      max_angular_accel: 5.0
       allow_reversing: false          # 後方センサ上部が死角なので後退はしない
 
 local_costmap:
@@ -81,13 +177,38 @@ local_costmap:
       use_sim_time: true
       update_frequency: 5.0
       publish_frequency: 2.0
-      global_frame: odom
+      # ⚠️⚠️ **`odom` にしてはいけない（2026-09-09 に実機で踏んだ。計画の案 2 に移行）。**
+      # MOLA は rep105 の値に関わらず「odometry」の TF（`odom -> base_link` と
+      # `map -> odom`）も出し続け、それは **MOLA 内部の時計**（起動からの秒数）である。
+      # 一方 localization の `map -> base_link` だけが ROS の時計。
+      # つまり `odom` を我々の静的な恒等変換と MOLA の動的変換の 2 つが名乗る状態になり、
+      # tf2 はフレームを最初に受けた種類（静的/動的）で確定するので、
+      # **どちらが先に届くかで動く時と動かない時がある。**
+      # 動的が先に立つと壁時計での参照が全部
+      #   `transformPoseInTargetFrame: Extrapolation Error looking up target frame`
+      # になり、**controller が経路を変換できず /cmd_vel が 1 度も出ない**
+      # （local costmap も `Message Filter dropping message: frame 'livox_frame'` で
+      # LiDAR を捨てる）。⚠️ **コストマップの中身は静的レイヤで埋まるので
+      # 「動いているように見える」。**気づく手は nav2.log の Extrapolation Error を数えること。
+      # `map` にすれば Nav2 は `odom` を一度も引かないので、この競合の外に出られる。
+      # 測位は漂流 0.7mm / ばらつき 0.39° なので `map` 自体が滑らかで、
+      # rolling window の狙い（局所コストマップを滑らかな系に置く）は保てる。
+      # ⚠️ behavior_server は既に global_frame: map なので、これで `odom` の参照者は居なくなる。
+      global_frame: map
       robot_base_frame: base_link
       rolling_window: true
+      # ⚠️ **local 側にも要る（2026-09-09 に実機で判った）。**
+      # 「rolling window は原点が毎周期変わるのでフル版が出る」というのは
+      # **歩いているときだけ**の話で、**静止中は原点が動かないので出ない。**
+      # 実機で立たせたまま測ったら /local_costmap/costmap は 12 秒待っても 0 通、
+      # /local_costmap/costmap_updates だけが 1.67 Hz で来ていた
+      # （フル版は transient_local の latched を取れば読めるので「壊れている」訳ではない）。
+      # 段 A の合否「周期的に届き、中身が全 0 でない」がこれで測れなくなるため足した。
+      always_send_full_costmap: true
       width: 8
       height: 8
       resolution: 0.10
-      robot_radius: 0.35              # ⚠️ 仮
+      robot_radius: 0.30              # 連結性の実測で決めた（冒頭の注記）
       plugins: [voxel_layer, inflation_layer]
       voxel_layer:
         plugin: nav2_costmap_2d::VoxelLayer
@@ -95,10 +216,33 @@ local_costmap:
         publish_voxel_map: true
         # ⚠️ 下端を 0 にすると LiDAR 自身が範囲外になり、レイキャストが一切できない
         # （2026-09-06 のオフライン検証で "Sensor origin ... is out of map bounds" が出た）。
-        # LiDAR は base_link より下に付いており、map 系では z ≈ -0.12m になる
+        #
+        # ⚠️⚠️ **高さ帯は map 系の z なので、読ませる .mm と必ず一対で動かす。**
+        # MOLA-LO 測位は ignore_lidar_pose_from_tf:=true で base_link ≡ livox_frame
+        # なので、map の z 原点は「地図を作ったときの初期姿勢の z」で決まる。
+        #
+        #   runs/<S>/mola_floor0/map.mm … MOLA_INITIAL_Z=1.228（床上高さ）で作り直した。
+        #                                 **床が z≈0**。下の値はこちら用（自然な値に戻した）
+        #   runs/<S>/mola_aligned/map.mm … 旧。MOLA_INITIAL_Z=-0.0437 なので**床が z≈-1.2**。
+        #                                 使うなら origin_z -1.40 にし、帯は 1.30 m 下げる
+        #                                 （実測の z 差。0.23 → -1.07 / 1.80 → 0.50）。
+        #                                 ⚠️ 旧記載の -1.10 は**床の振れ幅を知る前の値**で
+        #                                 余裕がほぼ無く、間欠失敗が再発する。測り直すこと
+        #
+        # ⚠️⚠️ **min_obstacle_height は「床の振れ幅」から決める。固定値を焼かないこと。**
+        # MOLA の絶対 z は歩行中に振れる（2026-09-07 実測: 590 秒で **0.119〜0.149 m**、
+        # 床の高さが +0.006 〜 +0.126 を行き来した）。センサ→床の距離自体は姿勢依存でもあり
+        # （G1 は二足なので立ち方で胴体高さが変わる）、定数にできない。
+        # **この帯が床の最大値を下回ると、床が間欠的に障害物として撃たれて機体が囲まれ、
+        # 経路が引けなくなる**（2026-09-07 に planner が 5 回中 1〜4 回しか通らなかった機構）。
+        # 下の 0.23 は quickstart/check_calibration.py が算出した値
+        # （床の最大 +0.126 に 10cm の余裕）。**記録や地図を替えたら測り直すこと**:
+        #   check_calibration.py <bag> --traj <traj.txt> --pcd <map.pcd>
+        # 同時に「向きのcalibration」と「z 原点」も判定してくれる
+        # （2026-09-07: 傾き最大 0.79 deg・床の中央 +0.046 m でどちらも OK）。
         origin_z: -0.60
         z_resolution: 0.15
-        z_voxels: 16
+        z_voxels: 16                  # -0.60 .. +1.80。LiDAR 自身の z≈+1.26 を含む
         max_obstacle_height: 1.80     # 天井は入れない
         mark_threshold: 1
         observation_sources: livox
@@ -108,7 +252,7 @@ local_costmap:
           sensor_frame: livox_frame
           marking: true
           clearing: true
-          min_obstacle_height: 0.10   # 床は障害物にしない
+          min_obstacle_height: 0.23   # 床(z≈0)の振れ幅から算出。上の注記を読むこと
           max_obstacle_height: 1.80
           obstacle_max_range: 2.0
           obstacle_min_range: 0.30    # 至近は機体自身が写る
@@ -128,23 +272,55 @@ global_costmap:
       global_frame: map
       robot_base_frame: base_link
       resolution: 0.10
+      # ⚠️ 既定の false では /global_costmap/costmap に**部分更新しか出ない**。
+      # 後から購読しても transient_local のキャッシュが無く、
+      # /global_costmap/costmap_updates だけが届いてフル版は 30 秒待っても来ない
+      # （解像度の問題ではない。0.05 → 0.1 に落としても同じだった）。
+      # ローカルは rolling window で原点が毎周期変わるためフル版が出るので、
+      # この症状はグローバル側にだけ出る。RViz2 の Global Costmap 表示と
+      # check_planning.py の「機体セルのコスト」がこれを要求する。
+      # sim 側（IsaacSim_Env/config/nav2.yaml）は先に入れてあった（2026-09-08）。
+      always_send_full_costmap: true
       track_unknown_space: true
-      robot_radius: 0.35              # ⚠️ 仮
+      robot_radius: 0.30              # 連結性の実測で決めた（冒頭の注記）
       plugins: [static_layer, voxel_layer, inflation_layer]
       static_layer:
         plugin: nav2_costmap_2d::StaticLayer
-        map_subscribe_transient_local: true
-        # 過去に作った地図（OctoMap で掃除済み）を map_server で /map に流して使う。
-        # octomap_server の /projected_map は走りながら育つので部屋の全体像を持てない。
-        # 先に読ませておけば、まだ見ていない場所も含めて経路を引ける
-        map_topic: /map
+        # ⚠️⚠️ **false でなければならない**（2026-09-16 実測）。
+        # octomap_server を `latch:=false` で起こすので /projected_map のパブリッシャは
+        # **VOLATILE** になる。TRANSIENT_LOCAL で購読すると QoS が噛み合わず、
+        # パブリッシャ側の Subscription count が **0** と数えられ、
+        # octomap_server は「購読者が居ない層は 2D 投影を計算しない」ので
+        # **地図が来ないだけでなく、そもそも作られない**。二重に静かに壊れる。
+        # なぜ latch:=false にするかは下の map_topic の注記を読むこと。
+        map_subscribe_transient_local: false
+        # ⚠️ **2026-09-16 に /map から移した。**机が動くたびに地図を作り直す手間を
+        # なくすため（docs/plan/2026-09-16-growing-map-octomap.md）。
+        # octomap_server が 3D の OctoMap を持ち、レイキャストで古い占有が消える。
+        #
+        # 「走りながら育つので部屋の全体像を持てない」問題は **種（.bt）** で解いた:
+        #   quickstart/octomap_seed_from_nav_map.py が nav_map_run から seed.bt を作り、
+        #   octomap_server の `octomap_path` に渡す。実測（段 1〜3）:
+        #     nav_map_run   占有 20,404 / クリア中央 0.728m / 壁 97.3% / 机 78.3% / wp 14/14
+        #     種の 2D 投影   占有 19,997 / クリア中央 0.762m / 壁 93.5% / 机 72.7% / wp 14/14
+        #   セル単位の重畳は ±1 セルで 99.9%。育てても種は **97.8% その場に残る**。
+        #
+        # ⚠️ octomap_server 側で必ず明示する値（既定が危ない）:
+        #   occupancy_min_z:=0.23 occupancy_max_z:=1.80  既定は ±100 ＝部屋全体が障害物
+        #     **この 2 つは下の min_obstacle_height / max_obstacle_height と同じ値にする。**
+        #     上げると占有セルが減る（0.50→17,613 / 0.85→13,145 / 1.30→7,509 セル）
+        #   sensor_model.max_range:=3.0   既定は -1.0 ＝無制限。無制限のレイは静止構造を
+        #     grazing 角で舐めて消す（2026-09-06 の地図作成では天井の 56.7% が消えた）
+        #   latch:=false                  既定 true。true だと octomap_full/binary/marker を
+        #     購読者の有無に関わらず毎スキャン出すので CPU が 4 倍（10 Hz で 48.7% -> 13.5%）
+        map_topic: /projected_map
       voxel_layer:
         plugin: nav2_costmap_2d::VoxelLayer
         enabled: true
         publish_voxel_map: true
         # ⚠️ 下端を 0 にすると LiDAR 自身が範囲外になり、レイキャストが一切できない
         # （2026-09-06 のオフライン検証で "Sensor origin ... is out of map bounds" が出た）。
-        # LiDAR は base_link より下に付いており、map 系では z ≈ -0.12m になる
+        # ⚠️ 高さ帯は map 系の z。**読ませる .mm と一対で動かす。**根拠は local_costmap 側の注記
         origin_z: -0.60
         z_resolution: 0.15
         z_voxels: 16
@@ -157,7 +333,7 @@ global_costmap:
           sensor_frame: livox_frame
           marking: true
           clearing: true
-          min_obstacle_height: 0.10
+          min_obstacle_height: 0.23
           max_obstacle_height: 1.80
           obstacle_max_range: 2.0
           obstacle_min_range: 0.30
@@ -172,12 +348,80 @@ planner_server:
   ros__parameters:
     use_sim_time: true
     expected_planner_frequency: 1.0
-    planner_plugins: [GridBased]
+    planner_plugins: [GridBased, Smac2D]
     GridBased:
       plugin: nav2_navfn_planner/NavfnPlanner
       tolerance: 0.5
       use_astar: true
       allow_unknown: true             # 未知を通す。広い部屋で証拠が薄いため
+    # 予備の planner。
+    #
+    # ⚠️⚠️ **2026-09-09: 下の「常用しないこと」は取り消した。Smac2D を採用する。**
+    # Isaac Sim の長距離ナビ（直線 15〜20 m・測位を真値固定）で測ると
+    # **結論が逆になった: Smac2D 3/3 到達・NavFn 0/3**。
+    # 1 区間目は出発地点もゴールも同一で、NavFn が 351 s で残り 2.95 m の
+    # 時間切れだった区間を Smac2D は 79 s で残り 0.04 m まで詰めている
+    # （時間は sim 時刻。壁時計では 899.7 s 対 203.1 s だったが、Isaac Sim が
+    # 実時間比 0.39x で動いていたため 2.6 倍に膨らんでいた）。
+    # 勝ち方は「速い」ではなく「詰まっても抜ける」（計画失敗 18 回すべてを
+    # リカバリ後の再探索で解いた）。詳細は
+    # docs/作業ログ/2026-09-09_1_プランナ比較_Smac2Dで到達.html
+    #
+    # **方針（2026-09-09 決定）: 下の実機計測（2026-09-07）は誤りとみなす。
+    # NavFn の再計測はしない。実機も Smac2D で走らせる。**
+    # ただし却下の理由は消さずに残す（消すと誰かが同じ道を再採用するため）。
+    #
+    # ⚠️ **この yaml を編集して既定を変える必要は無い。** 実機は Nav2 標準の
+    # BT を使い、その PlannerSelector の default_planner が "GridBased" なので、
+    # **ゴールを送る側で Smac2D を選ぶ**のが正しい:
+    #   - check_navigation.py の planner-id オプションに Smac2D を渡す
+    #   - RViz2 から投げるときは、先に /planner_selector へ Smac2D を
+    #     1 回発行しておく（transient_local なので以後ずっと効く）
+    # 具体的なコマンドは docs/manual/RViz2操作マニュアル.html にある。
+    #
+    # 入れた経緯: NavFn（GridBased）は**4連結**で伝播する。2026-09-07 に実機で、
+    # 機体の区画からの脱出口が**斜めだけの隘路**になった瞬間があり、そのときの
+    # コストマップでは 8連結なら 218,641 セル到達・4連結だと 25 セルで詰みだった
+    # （planner は 6ms で "failed to create plan" を返す）。
+    # そこで 8連結の Smac2D を足したが、**実測では逆に悪かった**:
+    #   同じゴールに 5 回投げて Smac2D 1/5 成功・GridBased 4/5 成功（2026-09-07）。
+    # 斜め隘路は本当に起きるが**支配的な要因ではない**。効いているのは、
+    # 立脚中の機体が揺れることと、散らかった場所でライブ層の障害物が出入りして
+    # コストマップが毎秒変わることで、**開けた場所に機体を置くのが本筋の対策**。
+    #   使うとき: ros2 action send_goal /compute_path_to_pose ... "{..., planner_id: 'Smac2D'}"
+    Smac2D:
+      # ⚠️ **2026-09-13: 0.25 に下げる案は実測で否決した。0.5 のままにする。**
+      #
+      # 「tolerance 0.5 のせいで経路終端がゴールの 0.18 m 手前になる」という前提で
+      # 0.25 へ下げる計画だったが、offline 再生（nav_map_clean / bag +230s）で
+      # 同条件 A/B を取ると **終端とゴールの距離は変わらなかった**:
+      #
+      #   tolerance 0.5  … 9 本成功 / 中央値 0.033 m / 最大 0.045 m
+      #   tolerance 0.25 … 7 本成功 / 中央値 0.034 m / 最大 0.040 m
+      #
+      # 理由: **tolerance は「ゴールのセルが通れないときに、その手前で打ち切ってよい量」**で、
+      # ゴールのセルが通れるなら A* はそのセルまで引く（残りはグリッド丸めの 0.1·√2 未満）。
+      # そして**通れないときは tolerance があっても計画ごと失敗する**——
+      # cost 99（inscribed）のゴールを 4 回投げて planner_server は
+      # "Smac2D: failed to create plan, no valid path found." を返した。
+      # ⇒ **どちらの側でも tolerance は効いていない。下げる理由も上げる理由も無い。**
+      #
+      # 到達判定の積み上がりも、したがって **0.03 + xy_goal_tolerance 0.30 ＝ 約 0.33 m**
+      # であって 0.48 m ではない。**詰めたいなら触るのは xy_goal_tolerance の方**。
+      # 測り直す入口: check_planning.py（--gap-max で終端とゴールの距離を出す）
+      plugin: nav2_smac_planner/SmacPlanner2D
+      tolerance: 0.5
+      allow_unknown: true
+      max_iterations: 1000000
+      max_on_approach_iterations: 1000
+      max_planning_time: 10.0
+      cost_travel_multiplier: 2.0
+      use_final_approach_orientation: false
+      smoother:
+        max_iterations: 1000
+        w_smooth: 0.3
+        w_data: 0.2
+        tolerance: 1.0e-10
 
 behavior_server:
   ros__parameters:
@@ -224,5 +468,5 @@ velocity_smoother:
     min_velocity: [-0.10, -0.20, -0.50]
     max_accel: [0.5, 0.5, 1.0]
     max_decel: [-0.8, -0.8, -1.5]
-    odom_topic: /unitree/slam_mapping/odom
+    odom_topic: /dog_odom      # feedback が OPEN_LOOP なので実際には読まれない
     odom_duration: 0.1

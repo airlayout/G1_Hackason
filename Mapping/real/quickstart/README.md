@@ -12,6 +12,19 @@
 ブラウザ可視化やMac向けRVizには、それぞれの節に記載した追加環境が必要。
 静止スキャンの経路は2026-09-02に実機で端から端まで実証した。
 
+---
+
+> ## ⚠️ このファイルは**建図**の話。測位と Nav2 は [README-nav2.md](README-nav2.md) を見ること
+>
+> | やりたいこと | 読む先 |
+> |---|---|
+> | LiDAR を録って地図にして GUI で見る | **このファイル** |
+> | **事前地図の上で自己位置を出す**（MOLA-LO） | [README-nav2.md](README-nav2.md) |
+> | **Nav2 で歩かせる** / `/cmd_vel` を足に通す | [README-nav2.md](README-nav2.md) |
+> | 実機に繋がらないときの切り分け | `bash quickstart/check_link.sh`（[README-nav2.md](README-nav2.md) §2） |
+
+---
+
 ## 通しの例
 
 初回配布（`## 配置`）を済ませてあれば、これで一周する。`Mapping/real`で実行する。
@@ -176,7 +189,8 @@ scp quickstart/probe_dds_topics.py quickstart/record_dds_to_bag.py \
     quickstart/mapping_ctl.py quickstart/diagnose_ros2.sh \
     quickstart/start_foxglove_bridge.sh \
     quickstart/odom_to_tf.py quickstart/start_odom_tf.sh \
-    quickstart/restamp_points.py quickstart/start_restamp.sh g1:~/mapping_tools/
+    quickstart/restamp_points.py quickstart/start_restamp.sh \
+    quickstart/record_topics.txt g1:~/mapping_tools/
 ssh g1 'chmod +x ~/mapping_tools/*.py ~/mapping_tools/*.sh'
 
 # ブラウザ可視化を使うなら、あわせてHumble環境も配る（第6節）
