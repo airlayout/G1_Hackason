@@ -35,6 +35,10 @@ export G1_PYTHON=/absolute/path/to/python   # 省略時は実行中のpython
 
 `check`以外はG1と通信します。`worker`以降は他の人がG1を使っていないときだけ実行してください。
 
+2026-10-24にUbuntu残存環境とGitHubを再照合した結果は
+[UBUNTU_RUNTIME_AUDIT_2026-10-24.md](UBUNTU_RUNTIME_AUDIT_2026-10-24.md)を参照してください。
+固定SHAのruntimeコードは変更していません。
+
 ## 主要機能
 
 - G1 camera、YOLO、person detection、banana detection、plushie detection。
