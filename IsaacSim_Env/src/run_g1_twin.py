@@ -16,7 +16,18 @@ Warehouse シーンに配置した G1 を、キーボードの速度指令で歩
 
 from __future__ import annotations
 
+import os
 import argparse
+
+# --- アセットの参照先をローカルのキャッシュへ向ける ---
+# ⚠️ isaaclab の import より先に行うこと。GroundPlaneCfg.usd_path の既定値は
+# isaaclab.sim の import 時に確定するので、後ろでやると床だけ S3 を見にいく。
+# 理由と仕組みは g1_twin/offline_assets.py の docstring に書いてある。
+from g1_twin.offline_assets import use_local_assets
+
+_LOCAL_ASSET_ROOT = use_local_assets()
+if _LOCAL_ASSET_ROOT:
+    print(f"[OK] アセットはローカルのキャッシュを使います: {_LOCAL_ASSET_ROOT}")
 
 # --- Isaac Sim の起動は他の import より先に行う必要がある ---
 from isaaclab.app import AppLauncher
@@ -33,6 +44,15 @@ parser.add_argument(
     action="store_true",
     help="Warehouse を使わず平地で実行する（動作確認用）",
 )
+parser.add_argument(
+    "--scene-usd",
+    type=str,
+    default="",
+    help=(
+        "Warehouse の代わりに読み込む USD ファイルのパス（実測地図から生成した"
+        "障害物メッシュ等）。床は含まれない前提で別途平地を敷く。--flat より優先"
+    ),
+)
 parser.add_argument("--x", type=float, default=0.0, help="G1 のスポーン X 座標")
 parser.add_argument("--y", type=float, default=0.0, help="G1 のスポーン Y 座標")
 parser.add_argument(
@@ -44,14 +64,21 @@ parser.add_argument(
     "--command-source",
     type=str,
     default="keyboard",
-    choices=("keyboard", "patrol", "ros"),
+    choices=("keyboard", "patrol", "ros", "goto"),
     help=(
         "速度指令の供給源。keyboard: 手動操作 / "
-        "patrol: LiDAR を見て自動巡回（SLAM 用）/ ros: Nav2 の /cmd_vel"
+        "patrol: LiDAR を見て自動巡回（SLAM 用）/ ros: Nav2 の /cmd_vel / "
+        "goto: --goto-x/--goto-y の座標へ障害物回避なしで直進（Nav2 不要）"
     ),
 )
 parser.add_argument(
     "--patrol-seed", type=int, default=0, help="自動巡回の乱数種（再現性のため）"
+)
+parser.add_argument(
+    "--goto-x", type=float, default=0.0, help="--command-source goto の目標 X 座標"
+)
+parser.add_argument(
+    "--goto-y", type=float, default=0.0, help="--command-source goto の目標 Y 座標"
 )
 parser.add_argument(
     "--max-steps",
@@ -86,13 +113,20 @@ def main() -> None:
 
     config = RunnerConfig(
         use_warehouse=not args.flat,
+        scene_usd_path=args.scene_usd,
         spawn_xy=(args.x, args.y),
         device=args.device,
         enable_ros=enable_ros,
         enable_camera=args.enable_cameras,
         command_source=args.command_source,
+        goto_xy=(args.goto_x, args.goto_y),
         patrol_seed=args.patrol_seed,
         max_steps=args.max_steps,
+        # ビューアのカメラを G1 に追従させる（既定オフ）。
+        # 長い距離を歩かせると起動時の固定カメラでは画角から出てしまうため、
+        # 見せる・録画するときだけ環境変数で有効にする。
+        # 他の設定（SCENE_USD / SPAWN_X / G1_PERFECT_LOC）と同じ流儀。
+        follow_camera=os.environ.get("G1_FOLLOW_CAM", "0") == "1",
     )
     runner = G1TwinRunner(checkpoint_path, config)
     runner.build_scene()
@@ -108,6 +142,8 @@ def main() -> None:
         runner.start_keyboard()
     elif args.command_source == "patrol":
         runner.start_patrol()
+    elif args.command_source == "goto":
+        runner.start_goto()
 
     if enable_ros:
         runner.start_ros()
