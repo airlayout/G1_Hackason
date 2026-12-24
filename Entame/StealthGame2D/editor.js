@@ -184,19 +184,27 @@ bindNumberField(fieldId, (value) => {
   stage = { ...stage, id: value };
   updateSaveTarget();
 });
-function bindAreaSizeField(el, apply) {
-  el.addEventListener("input", () => {
-    const meters = Number(el.value);
-    if (!Number.isFinite(meters)) return;
-    const clamped = Math.min(MAX_AREA_M, Math.max(MIN_AREA_M, meters));
-    if (clamped !== meters) el.value = clamped;
-    stage = apply(stage, Math.round(clamped * SCALE_PX_PER_M));
+function bindAreaSizeField(el, key) {
+  const apply = (meters) => {
+    stage = { ...stage, [key]: Math.round(meters * SCALE_PX_PER_M) };
     resizeCanvasToStage();
     draw();
+  };
+  // 入力の途中（「12」の「1」など）で欄を書き換えると続きを打てないので、範囲内の値だけを反映する。
+  el.addEventListener("input", () => {
+    const meters = Number(el.value);
+    if (el.value !== "" && meters >= MIN_AREA_M && meters <= MAX_AREA_M) apply(meters);
+  });
+  // 範囲外の値は、入力が確定してから直す。空や数字でない入力は元の値に戻す。
+  el.addEventListener("change", () => {
+    const meters = el.value === "" ? stage[key] / SCALE_PX_PER_M : Number(el.value);
+    const clamped = Math.min(MAX_AREA_M, Math.max(MIN_AREA_M, meters));
+    el.value = clamped;
+    apply(clamped);
   });
 }
-bindAreaSizeField(fieldWidthM, (s, px) => ({ ...s, width: px }));
-bindAreaSizeField(fieldHeightM, (s, px) => ({ ...s, height: px }));
+bindAreaSizeField(fieldWidthM, "width");
+bindAreaSizeField(fieldHeightM, "height");
 bindNumberField(fieldMoveSpeed, (metersPerSec) => {
   stage = { ...stage, guard: { ...stage.guard, moveSpeed: Math.round(metersPerSec * SCALE_PX_PER_M) } };
 });
@@ -312,6 +320,12 @@ saveButton.addEventListener("click", async () => {
   if (validation.blockedLegs.length > 0 || validation.stuckPoints.length > 0) {
     const proceed = window.confirm(
       "壁との衝突警告が出ています。このまま保存すると、警備員が壁にスタックする可能性があります。保存しますか？"
+    );
+    if (!proceed) return;
+  }
+  if (validation.outsidePoints.length > 0) {
+    const proceed = window.confirm(
+      `盤面の外に出ているものがあります: ${validation.outsidePoints.join(", ")}。このまま保存しますか？`
     );
     if (!proceed) return;
   }
@@ -508,6 +522,9 @@ function renderValidationMessages(validation) {
   }
   if (validation.blockedLegs.length > 0) {
     messages.push(`巡回ルートが壁を通っています: leg ${validation.blockedLegs.join(", ")}`);
+  }
+  if (validation.outsidePoints.length > 0) {
+    messages.push(`盤面の外に出ています: ${validation.outsidePoints.join(", ")}`);
   }
   if (messages.length === 0) {
     validationEl.textContent = "OK: 壁・巡回ルートに問題はありません";
