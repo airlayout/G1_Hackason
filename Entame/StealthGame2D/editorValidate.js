@@ -27,5 +27,17 @@ export function validateStage(stage) {
   checkPoint("GUARD", { x: stage.guard.x, y: stage.guard.y });
   stage.securityCameras.forEach((camera, i) => checkPoint(`CAMERA ${i + 1}`, camera));
 
-  return { blockedLegs, stuckPoints };
+  // エリアを狭くしたときなどに、盤面の外へ取り残された点
+  const isOutside = (pos) => pos.x < 0 || pos.y < 0 || pos.x > stage.width || pos.y > stage.height;
+  const outsidePoints = [
+    ["START", stage.start],
+    ["TARGET", stage.target],
+    ["GUARD", stage.guard],
+    ...stage.securityCameras.map((camera, i) => [`CAMERA ${i + 1}`, camera]),
+    ...path.map((pos, i) => [`巡回ルートの点 ${i}`, pos]),
+  ]
+    .filter(([, pos]) => isOutside(pos))
+    .map(([label]) => label);
+
+  return { blockedLegs, stuckPoints, outsidePoints };
 }
